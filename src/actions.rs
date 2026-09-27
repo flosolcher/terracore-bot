@@ -383,7 +383,7 @@ impl Runner<'_> {
 
         let board = self
             .api
-            .quest_board(self.account)
+            .quest_board()
             .context("fetching the mission board")?;
         let today = missions::today_utc(now_ms());
         if board.date != today {
@@ -925,7 +925,7 @@ mod tests {
     /// taken *before* any request, so a test that started reaching the network would
     /// fail or hang rather than quietly pass.
     pub(super) fn parts(active: Option<PrivateKey>) -> (Api, Broadcaster, AccountKeys) {
-        let api = Api::new("http://127.0.0.1:9", Duration::from_millis(50), 0);
+        let api = Api::new("http://127.0.0.1:9", Duration::from_millis(50), 0, 60);
         let hive = Broadcaster::new(
             vec!["http://127.0.0.1:9".into()],
             Duration::from_millis(50),

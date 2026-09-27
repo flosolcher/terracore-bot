@@ -253,6 +253,7 @@ fn missions_command(config: &Config, only: Option<&str>) -> Result<()> {
         &config.terracore.api,
         std::time::Duration::from_secs(config.terracore.timeout_secs),
         config.terracore.retries,
+        config.terracore.max_requests_per_minute,
     );
     let today = crate::missions::today_utc(crate::api::now_ms());
 
@@ -267,7 +268,7 @@ fn missions_command(config: &Config, only: Option<&str>) -> Result<()> {
                 continue;
             }
         };
-        let board = api.quest_board(&account.name)?;
+        let board = api.quest_board()?;
         let running = api.quests(&account.name).unwrap_or_default();
         let s = &account.settings.quest;
         let spendable = (player.hive_engine_scrap - s.min_scrap_reserve).max(0.0);
@@ -314,6 +315,7 @@ fn recommend_command(config: &Config, only: Option<&str>, apply: bool) -> Result
         &config.terracore.api,
         std::time::Duration::from_secs(config.terracore.timeout_secs),
         config.terracore.retries,
+        config.terracore.max_requests_per_minute,
     );
 
     for account in &config.accounts {

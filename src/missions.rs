@@ -15,11 +15,27 @@ use crate::api::{BoardSlot, Items, Player, Quest};
 pub type MissionKey = (String, String, u8);
 
 pub fn key_for(date: &str, slot: &BoardSlot) -> MissionKey {
+    // Prefer the template id. A board can carry two slots of the same type and
+    // tier, so keying on those alone would let one of them block the other.
+    if !slot.template_id.is_empty() {
+        return (date.to_string(), slot.template_id.clone(), 0);
+    }
     (
         date.to_string(),
         slot.quest_type.clone(),
         slot.tier.round() as u8,
     )
+}
+
+/// Whether a running quest came from this board slot.
+///
+/// The game's client pairs on `template_id` when both carry one and falls back to
+/// type and tier otherwise; the docs spell out why, and this follows it exactly.
+fn same_mission(quest: &Quest, slot: &BoardSlot) -> bool {
+    if !quest.template_id.is_empty() && !slot.template_id.is_empty() {
+        return quest.template_id == slot.template_id;
+    }
+    quest.quest_type == slot.quest_type && quest.tier.round() == slot.tier.round()
 }
 
 /// Minimum player level per tier.
@@ -190,13 +206,17 @@ pub fn blocked(
     running: &[Quest],
     spendable: f64,
 ) -> Option<Blocked> {
+    let now = crate::api::now_ms();
     if board_date != today {
         return Some(Blocked::StaleBoard);
     }
     // The client keys "already started" on type and tier for the current board day.
-    if running.iter().any(|q| {
-        q.quest_type == slot.quest_type && q.tier.round() == slot.tier.round() && !q.collected
-    }) {
+    if running
+        .iter()
+        // An uncollected quest past its expiry is dead, not running: the game will
+        // never pay it out, and treating it as live would block its slot for good.
+        .any(|q| same_mission(q, slot) && !q.collected && !q.expired(now))
+    {
         return Some(Blocked::AlreadyRunning);
     }
 
@@ -320,6 +340,11 @@ pub fn select<'a>(
             .scrap_cost
             .partial_cmp(&b.scrap_cost)
             .unwrap_or(std::cmp::Ordering::Equal),
+        // A simplification worth naming: the game multiplies relic rewards by a
+        // gear-investment factor (0.30 to 1.0, from the rarity and forge level of
+        // the item in the mission's slot) and collapses legendary and epic odds at
+        // the low tiers. Neither is modelled here, so `best_value` ranks on the
+        // base draws alone and will understate a well-geared high tier.
         crate::config::MissionOrder::BestValue => {
             let value = |m: &BoardSlot| {
                 if m.scrap_cost > 0.0 {
@@ -599,6 +624,98 @@ mod tests {
                 1e9
             ),
             None
+        );
+    }
+
+    #[test]
+    fn two_slots_of_the_same_type_and_tier_are_told_apart() {
+        // The game's docs are explicit that quest_type + tier is not unique. Keying
+        // on those alone lets one running mission block a different slot that
+        // happens to share them -- a whole mission silently skipped every day.
+        let p = player(100.0, 10_000.0);
+        let first = BoardSlot {
+            template_id: "aaa".into(),
+            quest_type: "combat".into(),
+            tier: 2.0,
+            scrap_cost: 1.0,
+            ..Default::default()
+        };
+        let second = BoardSlot {
+            template_id: "bbb".into(),
+            ..first.clone()
+        };
+        let running = vec![Quest {
+            template_id: "aaa".into(),
+            quest_type: "combat".into(),
+            tier: 2.0,
+            ..Default::default()
+        }];
+
+        assert_eq!(
+            blocked(&first, TODAY, TODAY, &p, &Items::default(), &running, 1e9),
+            Some(Blocked::AlreadyRunning)
+        );
+        assert_eq!(
+            blocked(&second, TODAY, TODAY, &p, &Items::default(), &running, 1e9),
+            None,
+            "a different slot must not be blocked by its twin"
+        );
+        // And their keys differ, so the started-memory tells them apart too.
+        assert_ne!(key_for(TODAY, &first), key_for(TODAY, &second));
+    }
+
+    #[test]
+    fn an_expired_uncollected_quest_stops_blocking_its_slot() {
+        // The failure this prevents is permanent and silent: a quest left
+        // uncollected past its expiry would mark its board slot "already running"
+        // for ever, and that mission would never be started again.
+        let p = player(100.0, 10_000.0);
+        let s = slot("combat", 1.0, 1.0);
+        let now = crate::api::now_ms();
+
+        let alive = vec![Quest {
+            quest_type: "combat".into(),
+            tier: 1.0,
+            expires_at: now + 86_400_000,
+            ..Default::default()
+        }];
+        assert_eq!(
+            blocked(&s, TODAY, TODAY, &p, &Items::default(), &alive, 1e9),
+            Some(Blocked::AlreadyRunning)
+        );
+
+        let dead = vec![Quest {
+            expires_at: now - 1_000,
+            ..alive[0].clone()
+        }];
+        assert_eq!(
+            blocked(&s, TODAY, TODAY, &p, &Items::default(), &dead, 1e9),
+            None,
+            "an expired quest must not block its slot for ever"
+        );
+    }
+
+    #[test]
+    fn without_template_ids_it_falls_back_to_type_and_tier() {
+        // Older records, or a board that omits them: the client does the same.
+        let p = player(100.0, 10_000.0);
+        let slot_no_id = slot("combat", 1.0, 1.0);
+        let running = vec![Quest {
+            quest_type: "combat".into(),
+            tier: 1.0,
+            ..Default::default()
+        }];
+        assert_eq!(
+            blocked(
+                &slot_no_id,
+                TODAY,
+                TODAY,
+                &p,
+                &Items::default(),
+                &running,
+                1e9
+            ),
+            Some(Blocked::AlreadyRunning)
         );
     }
 

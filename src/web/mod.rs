@@ -326,6 +326,7 @@ impl Panel {
                     &config.terracore.api,
                     Duration::from_secs(config.terracore.timeout_secs),
                     config.terracore.retries,
+                    config.terracore.max_requests_per_minute,
                 );
                 let player = match api.player(&name) {
                     Ok(player) => player,

@@ -6,8 +6,13 @@
 
 use std::time::Duration;
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::Instant;
+
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use tracing::warn;
 
 /// Milliseconds. The API speaks epoch-millis throughout, so the bot does too rather
 /// than converting back and forth at every comparison.
@@ -384,6 +389,12 @@ pub struct Inventory {
 pub struct Quest {
     #[serde(rename = "_id", default)]
     pub id: String,
+    /// Which board slot this came from. The game's own docs are explicit that
+    /// `quest_type` + `tier` is *not* unique -- a board can carry two slots of the
+    /// same type and tier -- so this is the only safe way to pair a running quest
+    /// with the slot it came from.
+    #[serde(default)]
+    pub template_id: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -392,14 +403,29 @@ pub struct Quest {
     pub tier: f64,
     #[serde(default)]
     pub completes_at: Millis,
+    /// When the reward stops being collectable -- about thirty days after it
+    /// finishes. Past this a quest is dead: collecting it would spend a
+    /// transaction for nothing, and treating it as "still running" would block its
+    /// board slot for good.
+    #[serde(default)]
+    pub expires_at: Millis,
     #[serde(default)]
     pub collected: bool,
 }
 
 impl Quest {
-    /// The client's rule: finished, and not already harvested.
+    /// Finished, not already harvested, and not past its expiry.
     pub fn collectable(&self, now: Millis) -> bool {
-        !self.collected && self.completes_at > 0 && self.completes_at <= now && !self.id.is_empty()
+        !self.collected
+            && self.completes_at > 0
+            && self.completes_at <= now
+            && !self.expired(now)
+            && !self.id.is_empty()
+    }
+
+    /// Past the point where the game will still pay out.
+    pub fn expired(&self, now: Millis) -> bool {
+        self.expires_at > 0 && self.expires_at <= now
     }
 }
 
@@ -407,14 +433,63 @@ impl Quest {
 // Client
 // ---------------------------------------------------------------------------
 
+/// The game's documented limit is 60 requests per minute per IP, and it answers
+/// 429 past it. This is a plain token bucket over a sliding minute.
+///
+/// It lives in the client rather than in the caller because every path that reaches
+/// the API has to obey it, and one forgotten call site is a 429 for everything else
+/// the bot is doing at that moment.
+struct RateLimiter {
+    /// When each recent request went out, oldest first.
+    recent: Mutex<VecDeque<Instant>>,
+    per_minute: u32,
+}
+
+impl RateLimiter {
+    fn new(per_minute: u32) -> Self {
+        Self {
+            recent: Mutex::new(VecDeque::new()),
+            per_minute: per_minute.max(1),
+        }
+    }
+
+    /// Block until another request is allowed, then record it.
+    fn acquire(&self) {
+        loop {
+            let wait = {
+                let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let minute = Duration::from_secs(60);
+                while recent
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) >= minute)
+                {
+                    recent.pop_front();
+                }
+                if recent.len() < self.per_minute as usize {
+                    recent.push_back(now);
+                    return;
+                }
+                // Wait until the oldest request falls out of the window.
+                recent
+                    .front()
+                    .map(|t| minute.saturating_sub(now.duration_since(*t)))
+                    .unwrap_or_default()
+            };
+            std::thread::sleep(wait.max(Duration::from_millis(50)));
+        }
+    }
+}
+
 pub struct Api {
     base: String,
     agent: ureq::Agent,
     retries: u32,
+    limiter: RateLimiter,
 }
 
 impl Api {
-    pub fn new(base: &str, timeout: Duration, retries: u32) -> Self {
+    pub fn new(base: &str, timeout: Duration, retries: u32, per_minute: u32) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(timeout)
             .user_agent(concat!("terracore-bot/", env!("CARGO_PKG_VERSION")))
@@ -423,6 +498,7 @@ impl Api {
             base: base.trim_end_matches('/').to_string(),
             agent,
             retries,
+            limiter: RateLimiter::new(per_minute),
         }
     }
 
@@ -438,6 +514,7 @@ impl Api {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(400 * attempt as u64));
             }
+            self.limiter.acquire();
             let mut request = self.agent.get(&url);
             for (k, v) in query {
                 request = request.query(k, v);
@@ -451,6 +528,23 @@ impl Api {
                 // A 404 is an answer, not a transport failure: retrying cannot change
                 // it, and the caller wants to hear about it now.
                 Err(ureq::Error::Status(404, _)) => bail!("{url} returned 404"),
+                // Rate limited. The ordinary backoff is far too short here -- it
+                // would keep the bucket empty and turn one 429 into a run of them --
+                // so honour Retry-After when the server sends one and back off hard
+                // when it does not.
+                Err(ureq::Error::Status(429, response)) => {
+                    let after = response
+                        .header("Retry-After")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or_else(|| 5 * (attempt as u64 + 1));
+                    warn!(
+                        %url,
+                        seconds = after,
+                        "rate limited by the game API; backing off"
+                    );
+                    std::thread::sleep(Duration::from_secs(after.clamp(1, 120)));
+                    last = Some(anyhow::anyhow!("{url} rate limited (429)"));
+                }
                 Err(e) => last = Some(anyhow::Error::new(e).context(format!("requesting {url}"))),
             }
         }
@@ -506,14 +600,27 @@ impl Api {
         }
     }
 
-    /// Today's mission board for this account.
-    pub fn quest_board(&self, name: &str) -> Result<QuestBoard> {
-        self.get("/quest_board", &[("username", name.to_string())])
+    /// Today's mission board.
+    ///
+    /// The board is global. The endpoint still accepts `?username=` but ignores it
+    /// -- the per-player beta ended in 2026-06 -- so passing one would only imply a
+    /// per-account board that does not exist.
+    pub fn quest_board(&self) -> Result<QuestBoard> {
+        self.get("/quest_board", &[])
     }
 
     /// Crates and consumables held.
     pub fn inventory(&self, name: &str) -> Result<Inventory> {
         self.get(&format!("/items/{name}"), &[])
+    }
+
+    /// The API version, which the game asks integrations to check on start-up.
+    ///
+    /// A change here means costs, burn rates or response shapes may have moved --
+    /// and this bot encodes several of those as constants, so it is worth saying
+    /// out loud rather than discovering through a rejected transaction.
+    pub fn version(&self) -> Result<ApiVersion> {
+        self.get("/version", &[])
     }
 
     /// How many game transactions are queued for processing. A long queue means the
@@ -527,6 +634,18 @@ impl Api {
         let queue: Queue = self.get("/transactions", &[])?;
         Ok(queue.transactions.max(0.0) as u64)
     }
+}
+
+/// What `/version` reports.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ApiVersion {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub released: String,
+    #[serde(default)]
+    pub changelog: String,
 }
 
 /// Render a float the way JavaScript's `String(x)` would. Amounts sent to
@@ -653,6 +772,39 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_quest_is_neither_collectable_nor_running() {
+        // Real data: the game sets expires_at about thirty days after completion.
+        // Past it, collecting spends a transaction for nothing.
+        let now = 1_000_000;
+        let dead = Quest {
+            id: "x".into(),
+            completes_at: 500_000,
+            expires_at: 900_000,
+            ..Default::default()
+        };
+        assert!(dead.expired(now));
+        assert!(
+            !dead.collectable(now),
+            "an expired quest must not be collected"
+        );
+
+        let alive = Quest {
+            expires_at: 1_100_000,
+            ..dead.clone()
+        };
+        assert!(!alive.expired(now));
+        assert!(alive.collectable(now));
+
+        // Records without the field at all must not be treated as expired.
+        let no_field = Quest {
+            expires_at: 0,
+            ..dead.clone()
+        };
+        assert!(!no_field.expired(now));
+        assert!(no_field.collectable(now));
+    }
+
+    #[test]
     fn a_quest_is_collectable_once_and_only_once_it_has_finished() {
         let now = 1_000;
         let done = Quest {
@@ -676,5 +828,66 @@ mod tests {
             ..Default::default()
         };
         assert!(!harvested.collectable(now));
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_limiter_lets_a_burst_through_up_to_the_limit() {
+        let limiter = RateLimiter::new(5);
+        let started = Instant::now();
+        for _ in 0..5 {
+            limiter.acquire();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "the first {} within the window must not be delayed",
+            5
+        );
+    }
+
+    #[test]
+    fn the_limiter_makes_the_next_request_wait() {
+        // One per minute, so the second call has to wait out the window. Rather
+        // than sleeping a minute in a test, check that the bucket reports itself
+        // full and computes a wait close to the full window.
+        let limiter = RateLimiter::new(1);
+        limiter.acquire();
+        let recent = limiter.recent.lock().unwrap();
+        assert_eq!(recent.len(), 1);
+        let waited = Duration::from_secs(60).saturating_sub(recent[0].elapsed());
+        assert!(
+            waited > Duration::from_secs(59),
+            "a full bucket must wait out most of the minute, got {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_zero_limit_is_treated_as_one_rather_than_deadlocking() {
+        // A misconfigured 0 would otherwise never admit a request at all.
+        let limiter = RateLimiter::new(0);
+        assert_eq!(limiter.per_minute, 1);
+        limiter.acquire();
+    }
+
+    #[test]
+    fn old_requests_leave_the_window() {
+        let limiter = RateLimiter::new(2);
+        {
+            let mut recent = limiter.recent.lock().unwrap();
+            // Two requests from over a minute ago must not count against the limit.
+            let stale = Instant::now() - Duration::from_secs(61);
+            recent.push_back(stale);
+            recent.push_back(stale);
+        }
+        let started = Instant::now();
+        limiter.acquire();
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "expired entries must be pruned rather than blocking"
+        );
     }
 }

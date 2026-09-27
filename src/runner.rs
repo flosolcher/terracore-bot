@@ -42,6 +42,7 @@ impl Bot {
             &config.terracore.api,
             Duration::from_secs(config.terracore.timeout_secs),
             config.terracore.retries,
+            config.terracore.max_requests_per_minute,
         );
         let hive = Broadcaster::new(
             config.hive.nodes.clone(),
@@ -70,8 +71,32 @@ impl Bot {
     /// Check every configured account resolves to a key and print what each one can
     /// do. Run once at startup so a missing key is an error before the first cycle,
     /// not a surprise four hours in.
+    /// The API version this bot was written against.
+    ///
+    /// Costs, burn rates and response shapes are versioned, and several of them are
+    /// constants in this codebase -- the quest tier tables, the stat curves, the
+    /// four-hour boss cooldown. A bump is the signal to re-check them.
+    const BUILT_AGAINST_API: &'static str = "2026.08.1";
+
     pub fn preflight(&self) -> Result<()> {
         self.hive.verify_chain()?;
+
+        // The game asks integrations to do this on start-up, and it is cheap
+        // insurance against a silent divergence.
+        match self.api.version() {
+            Ok(v) if v.version == Self::BUILT_AGAINST_API => {
+                info!(api = %v.version, released = %v.released, "game API version");
+            }
+            Ok(v) => warn!(
+                api = %v.version,
+                built_against = Self::BUILT_AGAINST_API,
+                changelog = %v.changelog,
+                "the game API has moved since this bot was written -- costs, burn \
+                 rates or response shapes may have changed. Check the changelog \
+                 before trusting anything that spends."
+            ),
+            Err(e) => warn!(error = %e, "could not read the game API version"),
+        }
         for account in &self.config.accounts {
             if !account.enabled {
                 info!(account = %account.name, "disabled in the config; skipping");
@@ -80,6 +105,23 @@ impl Bot {
             let keys = self.keys.for_account(&account.name)?;
             let s = &account.settings;
             let enabled = s.enabled_actions();
+
+            // The game decays a player's mine rate by 10% a week after 14 days
+            // without a "sink" action, down to a floor of 25%. Battling and
+            // claiming do not count -- only starting a quest, fighting a boss,
+            // upgrading a stat or forging an item. A bot doing only the core loop
+            // therefore watches its own income fall, which is a slow and very
+            // quiet way to lose.
+            let has_sink = s.spend.enabled || s.boss.enabled || (s.quest.enabled && s.quest.start);
+            if !has_sink {
+                warn!(
+                    account = %account.name,
+                    "nothing enabled here resets the mine-rate decay timer. The game \
+                     decays mining 10% a week after 14 idle days (floor 25%), and \
+                     only quest starts, boss fights, stat upgrades and item forges \
+                     count -- battles and claims do not."
+                );
+            }
 
             // A reserve of zero means "spend everything", which is a legitimate
             // choice and a surprising default. Say it once at start-up rather than
@@ -525,6 +567,7 @@ pub fn status(config: &Config) -> Result<()> {
         &config.terracore.api,
         Duration::from_secs(config.terracore.timeout_secs),
         config.terracore.retries,
+        config.terracore.max_requests_per_minute,
     );
     let held = crate::keys::list(&config.wallet_path()).unwrap_or_default();
 
@@ -609,6 +652,7 @@ pub fn targets(config: &Config, only: Option<&str>, show: usize) -> Result<()> {
         &config.terracore.api,
         Duration::from_secs(config.terracore.timeout_secs),
         config.terracore.retries,
+        config.terracore.max_requests_per_minute,
     );
 
     let mut blacklist: HashSet<String> = config

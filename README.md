@@ -16,6 +16,18 @@ $ terracore-bot targets
   refused: 1 battled in the last minute
 ```
 
+## Keep your mine rate alive
+
+The single most consequential rule in the game for a bot, and the least obvious:
+
+> The game decays your mine rate by **10% a week after 14 idle days**, down to a
+> floor of 25%. Only a *sink* action resets the clock — starting a quest, fighting a
+> boss, upgrading a stat, or forging an item. **Battling and claiming do not count.**
+
+So a bot doing nothing but the core loop watches its own income fall away, quietly,
+over months. Enable at least one of `spend` (stat upgrades), `quest.start` or `boss`
+and the clock keeps resetting. The bot warns at start-up when none of them is on.
+
 ## Why a rewrite
 
 The old bot was a 2023 Python script against `beem` and the `terracore.herokuapp.com`
@@ -398,8 +410,34 @@ starting from a stale copy burns the SCRAP on a mission that no longer exists.
 - Timed buff consumables (`crit`, `damage`, `rage`, `protection`) are deliberately
   left alone: burning a 24-hour buff on a schedule wastes most of it.
 - The `focus` consumable is understood by the targeting code but never spent.
+- Item forging (FLUX to `@terracore`, memo `terracore_forge-<item_number>`), which is
+  also a sink action and would reset the decay clock.
+- Quests carry an `expires_at` that this bot does not yet act on.
 - Mission *collection* has still not been seen against live data — no account checked
   had one finish. A shape mismatch means "nothing to collect", not a crash.
+
+## The game's own documentation
+
+Everything here was originally reverse-engineered from the minified client bundle,
+which was the only source at the time. The game now publishes proper docs, and they
+are the authority — check them before trusting anything below:
+
+- [llms.txt](https://www.terracoregame.com/llms.txt) — a compact overview written for
+  exactly this purpose
+- [Bot & Automation Guide](https://www.terracoregame.com/wiki/developers/bot-guide)
+- [OpenAPI spec](https://api.terracoregame.com/swagger.json)
+
+Two things from those docs shape this bot directly:
+
+**Rate limit: 60 requests per minute per IP**, with 429 past it. The API client holds
+a token bucket over a sliding minute (`terracore.max_requests_per_minute`, default 45
+to leave headroom for a `status` call or the panel on the same IP) and honours
+`Retry-After` on a 429 rather than retrying straight into another one.
+
+**The API is versioned** and a bump signals that costs or response shapes may have
+moved. Several of those are constants here — the quest tier tables, the stat curves,
+the boss cooldown — so the bot reads `/version` at start-up and says so loudly if it
+no longer matches the version it was written against (`2026.08.1`).
 
 ## Credit
 

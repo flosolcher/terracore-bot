@@ -89,6 +89,9 @@ pub struct Terracore {
     pub timeout_secs: u64,
     /// Retries per request, matching the website's own client.
     pub retries: u32,
+    /// Requests per minute. The game documents 60 per IP and answers 429 past it;
+    /// the default leaves headroom for a `status` call or the panel on the same IP.
+    pub max_requests_per_minute: u32,
 }
 
 impl Default for Terracore {
@@ -97,6 +100,7 @@ impl Default for Terracore {
             api: "https://api.terracoregame.com".into(),
             timeout_secs: 20,
             retries: 2,
+            max_requests_per_minute: 45,
         }
     }
 }
