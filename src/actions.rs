@@ -1,7 +1,7 @@
 //! The five things the bot does, each one self-contained and each one able to say
 //! why it did nothing.
 //!
-//! Two of them -- boss fights and upgrades -- move Hive-Engine tokens and so need an
+//! Two of them -- boss fights and upgrades -- move HiveDEX tokens and so need an
 //! active key. They refuse to run without one even if the config enables them.
 
 use std::collections::HashSet;
@@ -114,7 +114,7 @@ impl Runner<'_> {
     // Claim
     // -----------------------------------------------------------------------
 
-    /// Move the stash into the Hive-Engine wallet.
+    /// Move the stash into the HiveDEX wallet.
     ///
     /// The amount is rendered with eight decimals exactly as the website does; the
     /// game reads this string, so its shape is part of the interface.
@@ -449,14 +449,9 @@ impl Runner<'_> {
                 slot.tier.round() as u8,
                 tx_hash()
             );
-            let sent = self.hive.engine_transfer(
-                self.account,
-                active,
-                "SCRAP",
-                "null",
-                &format_number(slot.scrap_cost),
-                json!(memo),
-            )?;
+            let sent =
+                self.hive
+                    .dex_burn(self.account, active, "SCRAP", slot.scrap_cost, &memo)?;
             info!(
                 account = self.account,
                 mission = %slot.name,
@@ -591,7 +586,7 @@ impl Runner<'_> {
 
     /// Fight planet bosses whose four-hour cooldown has expired.
     ///
-    /// Each fight burns FLUX through Hive-Engine, so this is gated twice: on the
+    /// Each fight burns FLUX on HiveDEX, so this is gated twice: on the
     /// config flag and on an active key actually being present.
     pub fn boss_fights(&self) -> Result<Outcome> {
         let s = &self.settings.boss;
@@ -689,18 +684,15 @@ impl Runner<'_> {
                 break;
             }
 
-            let sent = self.hive.engine_transfer(
-                self.account,
-                active,
-                "FLUX",
-                "null",
-                &format_number(planet.flux),
-                json!({
-                    "hash": format!("terracore_boss_fight-{}", tx_hash()),
-                    "planet": planet.name,
-                    "description": format!("Terracore Boss Fight - {}", planet.name),
-                }),
-            )?;
+            // HiveDEX memos are strings, so the client sends this object serialized.
+            let memo = json!({
+                "hash": format!("terracore_boss_fight-{}", tx_hash()),
+                "planet": planet.name,
+            })
+            .to_string();
+            let sent = self
+                .hive
+                .dex_burn(self.account, active, "FLUX", planet.flux, &memo)?;
             info!(
                 account = self.account,
                 planet = %planet.name,
@@ -814,16 +806,11 @@ impl Runner<'_> {
         Ok(Some(out_of_reach as f64 * 100.0 / board.len() as f64))
     }
 
-    /// Send SCRAP to `null`, which is how the game charges for a stat or for favor.
+    /// Burn SCRAP on HiveDEX, which is how the game charges for a stat or for favor.
     fn burn(&self, active: &PrivateKey, amount: f64, memo: &str) -> Result<()> {
-        let sent = self.hive.engine_transfer(
-            self.account,
-            active,
-            "SCRAP",
-            "null",
-            &format_number(amount),
-            json!(memo),
-        )?;
+        let sent = self
+            .hive
+            .dex_burn(self.account, active, "SCRAP", amount, memo)?;
         info!(
             account = self.account,
             amount = format!("{amount:.2}"),
@@ -839,7 +826,7 @@ impl Runner<'_> {
     fn stake(&self, active: &PrivateKey, amount: f64, why: &str) -> Result<()> {
         let sent = self
             .hive
-            .engine_stake(self.account, active, "SCRAP", &format_number(amount))?;
+            .dex_stake(self.account, active, "SCRAP", amount)?;
         info!(
             account = self.account,
             amount = format!("{amount:.2}"),

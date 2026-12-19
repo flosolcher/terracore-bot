@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use hivecomb::operations::{CustomJson, Operation};
 use hivecomb::rpc::{HealthPolicy, NodeClient, UreqTransport};
 use hivecomb::{Chain, PrivateKey, TaposCache, Transaction};
@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use tracing::debug;
 
 /// Which authority a broadcast needs. Posting covers everything the game itself
-/// reads; active is only for Hive-Engine token movements, which is why the two
-/// features that need it are opt-in.
+/// reads; active is only for HiveDEX token movements, which is why the features
+/// that need it are opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
     Posting,
@@ -146,58 +146,96 @@ impl Broadcaster {
         Ok(Sent::Broadcast { trx_id })
     }
 
-    /// Stake SCRAP to yourself.
+    /// Stake a HiveDEX token to yourself.
     ///
-    /// A different contract action from a transfer, and the difference matters: the
-    /// tokens are not spent. They keep counting as your balance, they raise dodge,
-    /// luck and the stash ceiling, and they can be unstaked later -- which is why
-    /// this is the one sink the bot can be generous with.
-    pub fn engine_stake(
+    /// A different operation from a burn, and the difference matters: the tokens are
+    /// not spent. They keep counting as your balance, they raise dodge, luck and the
+    /// stash ceiling, and they can be unstaked later -- which is why this is the one
+    /// sink the bot can be generous with.
+    pub fn dex_stake(
         &self,
         account: &str,
         key: &PrivateKey,
         symbol: &str,
-        quantity: &str,
+        amount: f64,
     ) -> Result<Sent> {
-        let payload = json!({
-            "contractName": "tokens",
-            "contractAction": "stake",
-            "contractPayload": {
-                "symbol": symbol,
-                "to": account,
-                "quantity": quantity,
-                "memo": format!("stake-{}", tx_hash()),
-            }
-        });
-        self.custom_json(account, key, Auth::Active, "ssc-mainnet-hive", payload)
+        let payload = stake_payload(symbol, amount)?;
+        self.custom_json(account, key, Auth::Active, HIVEDEX_ID, payload)
     }
 
-    /// A Hive-Engine token transfer, wrapped in the `ssc-mainnet-hive` custom_json
-    /// the sidechain listens for. Always active authority: this moves tokens.
-    ///
-    /// `memo` is a `Value` and not a string on purpose -- the boss fight passes an
-    /// object, and the sidechain carries it through either way.
-    pub fn engine_transfer(
+    /// Burn a HiveDEX token, which is how the game charges for everything it sells:
+    /// stats, favor, missions, boss fights. The memo tells the game what was bought.
+    /// Always active authority: this moves tokens.
+    pub fn dex_burn(
         &self,
         account: &str,
         key: &PrivateKey,
         symbol: &str,
-        to: &str,
-        quantity: &str,
-        memo: Value,
+        amount: f64,
+        memo: &str,
     ) -> Result<Sent> {
-        let payload = json!({
-            "contractName": "tokens",
-            "contractAction": "transfer",
-            "contractPayload": {
-                "symbol": symbol,
-                "to": to,
-                "quantity": quantity,
-                "memo": memo,
-            }
-        });
-        self.custom_json(account, key, Auth::Active, "ssc-mainnet-hive", payload)
+        let payload = burn_payload(symbol, amount, memo)?;
+        self.custom_json(account, key, Auth::Active, HIVEDEX_ID, payload)
     }
+}
+
+/// The custom_json id HiveDEX listens for. SCRAP and FLUX moved there from
+/// Hive-Engine on 2026-12-17; the game no longer reads `ssc-mainnet-hive` at all.
+pub const HIVEDEX_ID: &str = "hivedex";
+
+/// Decimals of SCRAP and FLUX on HiveDEX. Amounts travel as integer strings in
+/// units of 10^-8, both in payloads and in balance responses.
+pub const HIVEDEX_PRECISION: usize = 8;
+
+/// HiveDEX rejects a memo longer than this many UTF-8 bytes.
+const HIVEDEX_MEMO_MAX_BYTES: usize = 256;
+
+/// Render an amount the way the game client does for HiveDEX: `toFixed(8)` with the
+/// decimal point removed and leading zeros dropped, so 1273 becomes `127300000000`.
+///
+/// Zero, negative and non-finite amounts are refused here, as the client refuses
+/// them, rather than being broadcast for the chain to reject.
+pub fn raw_amount(value: f64) -> Result<String> {
+    if !value.is_finite() || value < 0.0 {
+        bail!("invalid token amount {value}");
+    }
+    let fixed = format!("{value:.HIVEDEX_PRECISION$}");
+    let digits = fixed.replace('.', "");
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        bail!("token amount must be greater than zero: {value}");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn check_memo(memo: &str) -> Result<()> {
+    if memo.len() > HIVEDEX_MEMO_MAX_BYTES {
+        bail!(
+            "HiveDEX memo exceeds {HIVEDEX_MEMO_MAX_BYTES} bytes ({} bytes)",
+            memo.len()
+        );
+    }
+    Ok(())
+}
+
+/// `token.burn`, field for field and in the order the client builds it.
+fn burn_payload(symbol: &str, amount: f64, memo: &str) -> Result<Value> {
+    check_memo(memo)?;
+    Ok(json!({
+        "op": "token.burn",
+        "symbol": symbol.to_uppercase(),
+        "amount": raw_amount(amount)?,
+        "memo": memo,
+    }))
+}
+
+/// `token.stake` to the signer. The client leaves `to` out for a self-stake.
+fn stake_payload(symbol: &str, amount: f64) -> Result<Value> {
+    Ok(json!({
+        "op": "token.stake",
+        "symbol": symbol.to_uppercase(),
+        "amount": raw_amount(amount)?,
+    }))
 }
 
 /// Build the operation, separately from signing it.
@@ -267,8 +305,8 @@ mod tests {
     }
 
     #[test]
-    fn a_sidechain_payload_is_left_alone() {
-        let out = add_tx_hash("ssc-mainnet-hive", json!({ "contractName": "tokens" }));
+    fn a_hivedex_payload_is_left_alone() {
+        let out = add_tx_hash(HIVEDEX_ID, json!({ "op": "token.burn" }));
         assert!(out.get("tx-hash").is_none());
     }
 
@@ -316,5 +354,49 @@ mod tests {
         let parsed: Value = serde_json::from_str(&op.json).unwrap();
         assert_eq!(parsed["target"], "bob");
         assert!(parsed["tx-hash"].is_string());
+    }
+
+    #[test]
+    fn amounts_render_as_raw_integer_strings() {
+        // Values seen in real game transactions on 2026-12-19.
+        assert_eq!(raw_amount(1273.0).unwrap(), "127300000000");
+        assert_eq!(raw_amount(1.0).unwrap(), "100000000");
+        assert_eq!(raw_amount(27556.0).unwrap(), "2755600000000");
+        assert_eq!(raw_amount(108570.25).unwrap(), "10857025000000");
+        assert_eq!(raw_amount(0.00000001).unwrap(), "1");
+        // Beyond eight decimals the amount is rounded, as `toFixed(8)` does.
+        assert_eq!(raw_amount(1.234567891).unwrap(), "123456789");
+        assert_eq!(raw_amount(1e15).unwrap(), "100000000000000000000000");
+    }
+
+    #[test]
+    fn amounts_the_client_would_refuse_are_refused() {
+        for bad in [0.0, 0.000000001, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(raw_amount(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_burn_matches_what_the_game_client_sends() {
+        let payload = burn_payload("scrap", 1273.0, "terracore_quest_start-salvage-3-abc").unwrap();
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap(),
+            r#"{"op":"token.burn","symbol":"SCRAP","amount":"127300000000","memo":"terracore_quest_start-salvage-3-abc"}"#
+        );
+    }
+
+    #[test]
+    fn a_self_stake_names_no_recipient() {
+        let payload = stake_payload("SCRAP", 2000.0).unwrap();
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap(),
+            r#"{"op":"token.stake","symbol":"SCRAP","amount":"200000000000"}"#
+        );
+    }
+
+    #[test]
+    fn an_oversized_memo_is_refused_before_signing() {
+        assert!(burn_payload("SCRAP", 1.0, &"x".repeat(256)).is_ok());
+        assert!(burn_payload("SCRAP", 1.0, &"x".repeat(257)).is_err());
     }
 }

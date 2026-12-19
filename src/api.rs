@@ -10,8 +10,11 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use std::collections::HashMap;
+
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use serde_json::Value;
 use tracing::warn;
 
 /// Milliseconds. The API speaks epoch-millis throughout, so the bot does too rather
@@ -150,7 +153,7 @@ impl Items {
 pub struct Player {
     #[serde(default)]
     pub username: String,
-    /// Unclaimed scrap sitting in the stash. Claiming moves it to the Hive-Engine
+    /// Unclaimed scrap sitting in the stash. Claiming moves it to the HiveDEX
     /// balance; it is *not* spendable where it is.
     #[serde(default)]
     pub scrap: f64,
@@ -179,12 +182,18 @@ pub struct Player {
     /// is decided on.
     #[serde(default)]
     pub stats: Stats,
-    /// Liquid SCRAP in the Hive-Engine wallet -- what upgrades are paid from.
+    /// Liquid SCRAP in the wallet -- what upgrades are paid from.
+    ///
+    /// The name is the game's, kept from the Hive-Engine days. The game API still
+    /// returns this field, frozen at its pre-migration value; [`Api::player`]
+    /// replaces it with the HiveDEX balance, exactly as the game client does.
     #[serde(rename = "hiveEngineScrap", default)]
     pub hive_engine_scrap: f64,
     /// Staked SCRAP. Also the stash ceiling: the stash holds `stake + 1`.
+    /// Read from HiveDEX, like `hive_engine_scrap`.
     #[serde(rename = "hiveEngineStake", default)]
     pub hive_engine_stake: f64,
+    /// Liquid FLUX. Read from HiveDEX, like `hive_engine_scrap`.
     #[serde(default)]
     pub flux: f64,
     #[serde(default)]
@@ -551,15 +560,53 @@ impl Api {
         Err(last.unwrap_or_else(|| anyhow::anyhow!("requesting {url} failed")))
     }
 
+    /// The player, with wallet balances from HiveDEX.
+    ///
+    /// The game API's own balance fields stopped updating when SCRAP and FLUX moved
+    /// to HiveDEX, so they are overwritten here, as the game client does. When
+    /// HiveDEX cannot be reached the whole read fails: spending from a stale
+    /// balance is worse than skipping a cycle.
     pub fn player(&self, name: &str) -> Result<Player> {
-        let player: Player = self.get(&format!("/player/{name}"), &[])?;
+        let mut player: Player = self.get(&format!("/player/{name}"), &[])?;
         if let Some(error) = &player.error {
             bail!("the game reports `{error}` for {name}");
         }
         if player.username.is_empty() {
             bail!("the game returned no username for {name}");
         }
+        let wallet = self
+            .dex_balances(name)
+            .with_context(|| format!("reading the HiveDEX wallet of {name}"))?;
+        player.hive_engine_scrap = wallet.liquid("SCRAP");
+        player.hive_engine_stake = wallet.staked("SCRAP");
+        player.flux = wallet.liquid("FLUX");
         Ok(player)
+    }
+
+    /// `/v1/balances/<account>` from the first HiveDEX node that answers. A 404 is
+    /// an account that has never held a HiveDEX token: every balance is zero.
+    fn dex_balances(&self, name: &str) -> Result<DexWallet> {
+        let account = name.trim().to_lowercase();
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..=(self.retries as usize).max(HIVEDEX_RPC.len() - 1) {
+            let url = format!(
+                "{}/v1/balances/{account}",
+                HIVEDEX_RPC[attempt % HIVEDEX_RPC.len()]
+            );
+            match self.agent.get(&url).call() {
+                Ok(response) => {
+                    return response
+                        .into_json::<DexWallet>()
+                        .with_context(|| format!("decoding response from {url}"))
+                }
+                Err(ureq::Error::Status(404, _)) => return Ok(DexWallet::default()),
+                Err(e) => {
+                    warn!(%url, error = %e, "HiveDEX node failed; trying the next");
+                    last = Some(anyhow::Error::new(e).context(format!("requesting {url}")));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no HiveDEX node answered")))
     }
 
     /// The battle board, already filtered server-side to defenses below `max_defense`.
@@ -637,6 +684,40 @@ impl Api {
 }
 
 /// What `/version` reports.
+/// HiveDEX nodes, in the order the game client tries them.
+const HIVEDEX_RPC: [&str; 2] = ["https://rpc.hive-swap.com", "https://hiveswap.hashscore.fun"];
+
+/// A HiveDEX wallet. Amounts are raw integer strings in units of 10^-8; a token
+/// the account never held is missing or `null`.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct DexWallet {
+    #[serde(default)]
+    balances: HashMap<String, Value>,
+    #[serde(default)]
+    staked: HashMap<String, Value>,
+}
+
+impl DexWallet {
+    fn liquid(&self, symbol: &str) -> f64 {
+        self.balances.get(symbol).map_or(0.0, from_raw)
+    }
+
+    fn staked(&self, symbol: &str) -> f64 {
+        self.staked.get(symbol).map_or(0.0, from_raw)
+    }
+}
+
+/// A raw HiveDEX amount as a token count: `"127300000000"` is 1273. Anything that
+/// is not a number reads as zero, as it does in the game client.
+fn from_raw(raw: &Value) -> f64 {
+    let units = match raw {
+        Value::String(text) => text.trim().parse::<f64>().unwrap_or(0.0),
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    units / 10f64.powi(crate::hive::HIVEDEX_PRECISION as i32)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ApiVersion {
@@ -648,8 +729,8 @@ pub struct ApiVersion {
     pub changelog: String,
 }
 
-/// Render a float the way JavaScript's `String(x)` would. Amounts sent to
-/// Hive-Engine are compared as text by the contract, so this is not cosmetic.
+/// Render a float the way JavaScript's `String(x)` would, for query parameters and
+/// log lines. Token amounts on chain use [`crate::hive::raw_amount`] instead.
 ///
 /// Rust's `Display` for `f64` already prints a whole number with no trailing `.0`
 /// and otherwise picks the shortest representation that round-trips -- the same
@@ -661,7 +742,7 @@ pub struct ApiVersion {
 /// switches to exponent notation and Rust does not. No amount in this game comes
 /// close, so that divergence is noted rather than handled.
 pub fn format_number(value: f64) -> String {
-    // Rounded first, to stay inside Hive-Engine's eight decimals.
+    // Rounded first, to stay inside the tokens' eight decimals.
     let rounded = (value * 1e8).round() / 1e8;
     format!("{rounded}")
 }
@@ -669,6 +750,20 @@ pub fn format_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hivedex_wallet_reads_like_the_game_client_reads_it() {
+        // The shape `rpc.hive-swap.com/v1/balances/<account>` returned on 2026-12-19.
+        let wallet: DexWallet = serde_json::from_str(
+            r#"{"balances":{"SCRAP":"1803846318285","FLUX":null,"SWAP":"5"},
+                "staked":{"SCRAP":"2999900000000"},"pending_unstake":{}}"#,
+        )
+        .unwrap();
+        assert!((wallet.liquid("SCRAP") - 18038.46318285).abs() < 1e-9);
+        assert_eq!(wallet.staked("SCRAP"), 29999.0);
+        assert_eq!(wallet.liquid("FLUX"), 0.0, "null is an empty balance");
+        assert_eq!(wallet.staked("FLUX"), 0.0, "a missing token is an empty balance");
+    }
 
     #[test]
     fn numbers_render_like_the_website_does() {
