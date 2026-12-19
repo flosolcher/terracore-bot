@@ -42,7 +42,7 @@ This is a fresh implementation. Nothing was carried over but the idea.
 | | needs | notes |
 |---|---|---|
 | **Attack** | posting key | Picks targets with the game client's own rules and ranking. |
-| **Claim** | posting key | Empties the stash into your Hive-Engine balance. |
+| **Claim** | posting key | Empties the stash into your HiveDEX balance. |
 | **Missions** | posting key | Collects finished missions. |
 | **Start missions** | **active key** | Starts them from the daily board. Burns SCRAP. Off by default. |
 | **Crates** | posting key | Opens crates you hold. Free, but irreversible, so off by default. |
@@ -50,7 +50,7 @@ This is a fresh implementation. Nothing was carried over but the idea.
 | **Boss fights** | **active key** | Burns FLUX per fight, four-hour cooldown per planet. Off by default. |
 | **Spending** | **active key** | Turns surplus SCRAP into stats, crit and stake, rotating between them. Off by default. |
 
-The last two move Hive-Engine tokens, so they need an active authority. They are
+The rows marked **active key** burn or stake HiveDEX tokens, so they need an active authority. They are
 disabled in the shipped config, and even when enabled they refuse to run unless an
 active key is actually in the wallet — you get one warning at startup and a skip line
 each cycle, never a silent no-op.
@@ -212,9 +212,8 @@ game's own curves rather than taste:
   stopping point exactly and it self-limits near the cap.
 - **Staking is not spending.** The SCRAP stays yours; it buys dodge, luck and stash
   ceiling. Dodge is cheap to about 15% (~130k staked) and then walls hard. The cost
-  is time: **unstaking takes 28 days**, releasing a quarter every seven days
-  (Hive-Engine `unstakingCooldown` 28 over 4 transactions, delegation disabled), so
-  keep anything you might want to sell above `min_scrap_reserve`.
+  is time: **unstaking takes 28 days**, and on HiveDEX the whole amount unlocks at
+  once at the end, so keep anything you might want to sell above `min_scrap_reserve`.
 - **Favor** buys crit and is burned for good. Its price is flat inside a band and
   doubles at every edge, so the ceiling is on the *marginal* price rather than a
   target percentage — `max_scrap_per_crit_point` stops at the next cliff wherever it

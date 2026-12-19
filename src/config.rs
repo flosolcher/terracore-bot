@@ -268,7 +268,7 @@ impl Settings {
         actions
     }
 
-    /// Whether anything enabled here moves Hive-Engine tokens, and so cannot run
+    /// Whether anything enabled here moves HiveDEX tokens, and so cannot run
     /// without an active key in the wallet.
     pub fn needs_active_key(&self) -> bool {
         self.boss.enabled || self.spend.enabled || (self.quest.enabled && self.quest.start)
@@ -447,7 +447,7 @@ impl Default for ConsumableSettings {
     }
 }
 
-/// Boss fights burn FLUX through Hive-Engine, so they need an **active** key.
+/// Boss fights burn FLUX on HiveDEX, so they need an **active** key.
 /// Disabled unless both this flag and an active key in the wallet say otherwise.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
@@ -591,11 +591,10 @@ impl Default for FavorGoal {
 /// stash ceiling, so it is the natural home for anything the other goals cannot
 /// justify.
 ///
-/// The cost is time, and it is not small. Checked against Hive-Engine's `tokens`
-/// contract: SCRAP has `unstakingCooldown: 28` over `numberTransactions: 4`, so
-/// unstaking releases a quarter every seven days and takes **28 days** to finish.
-/// Delegation is disabled, so there is no route around it. Staked SCRAP is not
-/// spendable and not sellable until that runs.
+/// The cost is time, and it is not small. On HiveDEX, SCRAP has a 28-day
+/// (806,400-block) unstake cooldown and releases everything at once when it ends,
+/// per TerraCore's migration post of 2026-12-17. Staked SCRAP is not spendable and
+/// not sellable until that runs.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StakeGoal {
